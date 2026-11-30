@@ -122,4 +122,4 @@ CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build ./...
 
 ## 许可
 
-AGPL-3.0（见 `LICENSE`）。
+LGPL-3.0（见 `LICENSE`）。
