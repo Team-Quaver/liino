@@ -202,6 +202,7 @@ func (p *player) startCreateResourcesAndActivate() error {
 		SampleRate:      p.config.SampleRate,
 		Channels:        p.config.Channels,
 		FramesPerBuffer: p.config.FramesPerBuffer,
+		Positions:       p.config.Positions,
 	}
 	if err := p.streamOps.ConnectPlaybackStream(streamPtr, format); err != nil {
 		p.streamOps.DestroyStream(streamPtr)

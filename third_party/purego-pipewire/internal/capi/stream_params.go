@@ -46,6 +46,7 @@ const (
 	spaFormatAudioFormat   uint32 = 0x10001 // SPA_FORMAT_AUDIO_format
 	spaFormatAudioRate     uint32 = 0x10003 // SPA_FORMAT_AUDIO_rate
 	spaFormatAudioChannels uint32 = 0x10004 // SPA_FORMAT_AUDIO_channels
+	spaFormatAudioPosition uint32 = 0x10005 // SPA_FORMAT_AUDIO_position
 )
 
 // SPA media type and subtype identifiers (from spa/param/format.h).
@@ -82,7 +83,8 @@ func buildRawAudioParams(format portout.PlaybackFormat) (*connectParams, error) 
 			ErrInvalidPlaybackFormat, format.FramesPerBuffer)
 	}
 
-	// Layout of an SPA POD Object for EnumFormat with 5 properties:
+	// Layout of an SPA POD Object for EnumFormat with 5 properties, plus an
+	// optional sixth holding the channel map:
 	//
 	//   spa_pod       header   (8 bytes): {size, type}
 	//   object_body   body    (8 bytes): {objType, id}
@@ -91,19 +93,24 @@ func buildRawAudioParams(format portout.PlaybackFormat) (*connectParams, error) 
 	//   prop[2] audioFormat   (24 bytes): {key, flags, {4,Id}, value, pad}
 	//   prop[3] audioRate     (24 bytes): {key, flags, {4,Int}, value, pad}
 	//   prop[4] audioChannels (24 bytes): {key, flags, {4,Int}, value, pad}
+	//   prop[5] audioPosition (24 + 4n, padded to 8): an array of Id
 	//
-	// Total: 8 + 8 + 5×24 = 136 bytes.
+	// Total without the map: 8 + 8 + 5×24 = 136 bytes.
 	// Pod body size (excl. header): 8 + 120 = 128 bytes.
 
 	const propSize = 24                // key(4) + flags(4) + pod{4,4}(8) + value(4) + pad(4)
 	const objBodySize = 8 + 5*propSize // 128
-	const totalSize = 8 + objBodySize  // 136
+	posSize := 0
+	if len(format.Positions) > 0 {
+		posSize = idArrayPropSize(len(format.Positions))
+	}
+	totalSize := 8 + objBodySize + posSize
 
 	buf := make([]byte, totalSize)
 
 	// POD header
-	binary.LittleEndian.PutUint32(buf[0:4], objBodySize)   // size
-	binary.LittleEndian.PutUint32(buf[4:8], spaTypeObject) // type
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(objBodySize+posSize)) // size
+	binary.LittleEndian.PutUint32(buf[4:8], spaTypeObject)               // type
 
 	// Object body
 	binary.LittleEndian.PutUint32(buf[8:12], spaTypeObjectFormat) // objType
@@ -115,7 +122,10 @@ func buildRawAudioParams(format portout.PlaybackFormat) (*connectParams, error) 
 	off += writeIdProp(buf[off:], spaFormatMediaSubtype, spaMediaSubtypeRaw)
 	off += writeIdProp(buf[off:], spaFormatAudioFormat, spaAudioFormatF32P)
 	off += writeIntProp(buf[off:], spaFormatAudioRate, int32(format.SampleRate))
-	_ = writeIntProp(buf[off:], spaFormatAudioChannels, int32(format.Channels))
+	off += writeIntProp(buf[off:], spaFormatAudioChannels, int32(format.Channels))
+	if posSize > 0 {
+		_ = writeIdArrayProp(buf[off:], spaFormatAudioPosition, format.Positions)
+	}
 
 	cp := &connectParams{
 		storage: buf,
@@ -169,4 +179,46 @@ func writeIntProp(buf []byte, key uint32, value int32) int {
 	binary.LittleEndian.PutUint32(buf[16:20], uint32(value))
 	binary.LittleEndian.PutUint32(buf[20:24], 0) // padding
 	return 24
+}
+
+// idArrayPropSize is the size of an Id array property of n values, as
+// SPA_POD_PROP_SIZE counts it: sizeof(struct spa_pod_prop) (key + flags + the
+// value's pod header) plus the value pod's body (the array body word pair and
+// the values), padded to the 8 bytes SPA walks props with.
+func idArrayPropSize(n int) int {
+	size := 16 + 8 + 4*n
+	for size%8 != 0 {
+		size++
+	}
+	return size
+}
+
+// writeIdArrayProp writes an SPA POD property holding an array of Id values,
+// which is what SPA_FORMAT_AUDIO_position wants (enum spa_audio_channel).
+//
+// Layout, following struct spa_pod_array:
+//
+//	key(4) | flags(4) | pod{8 + 4n, Array}(8) | child{4, Id}(8) | values(4n) | pad
+//
+// The array body is a struct spa_pod (child.size, child.type), not a packed
+// word: SPA_POD_ARRAY_N_VALUES divides (pod.size - sizeof(spa_pod_array_body))
+// by child.size, so a packed body reads as an absurd child size and yields an
+// empty array.
+func writeIdArrayProp(buf []byte, key uint32, values []uint32) int {
+	binary.LittleEndian.PutUint32(buf[0:4], key)
+	binary.LittleEndian.PutUint32(buf[4:8], 0)                        // flags
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(8+4*len(values))) // pod body size
+	binary.LittleEndian.PutUint32(buf[12:16], spaTypeArray)
+	binary.LittleEndian.PutUint32(buf[16:20], 4)         // child.size
+	binary.LittleEndian.PutUint32(buf[20:24], spaTypeId) // child.type
+	off := 24
+	for _, v := range values {
+		binary.LittleEndian.PutUint32(buf[off:off+4], v)
+		off += 4
+	}
+	for off%8 != 0 {
+		buf[off] = 0
+		off++
+	}
+	return off
 }

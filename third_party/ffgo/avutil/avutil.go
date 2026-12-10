@@ -332,6 +332,13 @@ func FrameSetChannels(frame Frame, channels int32) {
 	layout.SetFrameChannels(frame, channels)
 }
 
+// FrameChannelPositions returns the frame's channel positions in data order,
+// as AVChannelPosition values (the AV_CH_* bit masks), or nil when the frame
+// carries no layout. See layout.FrameChannelPositions.
+func FrameChannelPositions(frame Frame) []uint32 {
+	return layout.FrameChannelPositions(unsafe.Pointer(frame))
+}
+
 // GetFrameChannels returns the number of audio channels.
 //
 // The channel count is cross-checked against the sample buffers, which makes it

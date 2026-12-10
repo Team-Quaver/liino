@@ -251,3 +251,57 @@ func dissectIntProperty(t *testing.T, prop []byte, label string, wantKey uint32,
 		t.Errorf("%s: value = %d, want %d", label, val, wantValue)
 	}
 }
+
+// TestBuildRawAudioParamsChannelMap locks the SPA_FORMAT_AUDIO_position
+// encoding, which is easy to get subtly wrong: the array body is a struct
+// spa_pod (child.size, child.type), not a packed word, and pod.size counts the
+// array body (8) plus the values. A packed body reads as an absurd child size
+// and PipeWire then negotiates an EMPTY channel map — which silently drops
+// every channel past the front pair.
+func TestBuildRawAudioParamsChannelMap(t *testing.T) {
+	positions := []uint32{3, 4, 12, 13} // FL FR RL RR
+	cp, err := buildRawAudioParams(portout.PlaybackFormat{
+		SampleRate:      48000,
+		Channels:        len(positions),
+		FramesPerBuffer: 1024,
+		Positions:       positions,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// The channel map is the sixth property: five 24-byte props after the
+	// object body (objType + id).
+	const propOff = 16 + 5*24
+	buf := cp.storage
+	if got := binary.LittleEndian.Uint32(buf[propOff : propOff+4]); got != 0x10005 {
+		t.Fatalf("expected key SPA_FORMAT_AUDIO_position (0x10005), got 0x%x", got)
+	}
+	if got := binary.LittleEndian.Uint32(buf[propOff+4 : propOff+8]); got != 0 {
+		t.Fatalf("expected prop flags 0, got %d", got)
+	}
+	if got := binary.LittleEndian.Uint32(buf[propOff+8 : propOff+12]); got != uint32(8+4*len(positions)) {
+		t.Fatalf("expected pod size %d (array body 8 + values), got %d", 8+4*len(positions), got)
+	}
+	if got := binary.LittleEndian.Uint32(buf[propOff+12 : propOff+16]); got != 13 {
+		t.Fatalf("expected pod type SPA_TYPE_Array (13), got %d", got)
+	}
+	if got := binary.LittleEndian.Uint32(buf[propOff+16 : propOff+20]); got != 4 {
+		t.Fatalf("expected child size 4, got %d", got)
+	}
+	if got := binary.LittleEndian.Uint32(buf[propOff+20 : propOff+24]); got != 3 {
+		t.Fatalf("expected child type SPA_TYPE_Id (3), got %d", got)
+	}
+	for i, want := range positions {
+		off := propOff + 24 + 4*i
+		if got := binary.LittleEndian.Uint32(buf[off : off+4]); got != want {
+			t.Fatalf("position %d: expected %d, got %d", i, want, got)
+		}
+	}
+
+	// The object body must cover the whole property, or the walker reads past
+	// the end and drops the map.
+	if got, want := binary.LittleEndian.Uint32(buf[0:4]), uint32(8+5*24+idArrayPropSize(len(positions))); got != want {
+		t.Fatalf("expected object body size %d, got %d", want, got)
+	}
+}

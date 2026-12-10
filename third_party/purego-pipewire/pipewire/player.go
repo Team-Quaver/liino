@@ -64,7 +64,12 @@ type PlayerConfig struct {
 	Channels        int
 	FramesPerBuffer int
 	SampleFormat    SampleFormat
-	UnderrunPolicy  UnderrunPolicy
+	// Positions is the channel map: one SPA channel position per channel, in
+	// data order. Leave it empty for stereo (PipeWire's default) — but note
+	// that an unset map makes PipeWire keep only the front pair of a
+	// multichannel stream.
+	Positions      []uint32
+	UnderrunPolicy UnderrunPolicy
 	// AppName/StreamName/MediaRole are shown by the OS mixer. Leave empty for
 	// the daemon defaults (which use the host process name).
 	AppName    string
@@ -219,6 +224,7 @@ func NewPlayer(config PlayerConfig, callbacks PlayerCallbacks) (Player, error) {
 		SampleRate:      config.SampleRate,
 		FramesPerBuffer: config.FramesPerBuffer,
 		Channels:        config.Channels,
+		Positions:       config.Positions,
 		UnderrunPolicy:  coreUnderrunPolicy,
 		AppName:         config.AppName,
 		StreamName:      config.StreamName,

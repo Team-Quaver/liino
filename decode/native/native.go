@@ -238,6 +238,10 @@ type stream struct {
 	hasPend bool
 	sample  int // source sample rate, refreshed when the decoder changes it
 	chans   int // source channel count
+	// layout is the real channel layout of the decoded frames, read before the
+	// resampler is allowed to default it. Nil until the first frame, and nil
+	// when FFmpeg reports no layout.
+	layout pcm.Layout
 	// outRate is the clock this stream produces (0 until the first frame if the
 	// probe carried no rate).
 	outRate int
@@ -264,6 +268,10 @@ type resampleFrom struct {
 
 func (s *stream) Format() pcm.Format { return s.chunk.Format }
 func (s *stream) Meta() decode.Meta  { return s.meta }
+
+// Layout reports the real channel layout of the decoded frames (see
+// decode.Layouter).
+func (s *stream) Layout() pcm.Layout { return s.layout }
 
 func (s *stream) logf(format string, args ...any) {
 	if s.log != nil {
@@ -356,10 +364,21 @@ func (s *stream) push(w *ffgo.FrameWrapper) (int, error) {
 		s.meta.Channels = channels
 	}
 
+	// Read the frame's own layout before anything overwrites it: it is what
+	// the output needs to describe the stream (PipeWire drops every channel
+	// past the front pair of a stream without a channel map).
+	if s.layout == nil {
+		if l := pcm.LayoutFromFFmpeg(w.ChannelPositions()); l != nil && len(l) == channels {
+			s.layout = l
+		}
+	}
 	// Opus mapping family 3 (QQ Music's 7.1.4 tier) decodes 12 planes but
 	// leaves the frame layout unspecified. swr_convert_frame reconfigures
-	// itself from the input frame and then fails on the unknown layout; give it
-	// the default layout for this channel count first.
+	// itself from the input frame and then fails on the unknown layout, and the
+	// resampler context is built with the default layout for this channel
+	// count anyway — so relabel the frame to match. Relabelling moves no
+	// samples: the data keeps the order the decoder produced, which is the
+	// order s.layout describes.
 	w.SetChannelLayout(channels)
 	raw := w.Raw()
 	out, err := s.resample.Resample(raw)

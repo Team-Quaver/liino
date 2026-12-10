@@ -135,6 +135,13 @@ type Stream interface {
 	Close() error
 }
 
+// Layouter is an optional Stream extension: the real channel layout of the
+// decoded frames, in data order. A stream that does not implement it is
+// assumed to carry pcm.DefaultLayout for its channel count.
+type Layouter interface {
+	Layout() pcm.Layout
+}
+
 // Options tunes opening behaviour. Zero values mean backend defaults.
 type Options struct {
 	// ProbeBytes limits how many bytes the demuxer may inspect.

@@ -153,6 +153,17 @@ func (f *FrameWrapper) Channels() int {
 	return int(avutil.GetFrameChannels(f.frame.ptr))
 }
 
+// ChannelPositions returns the frame's real channel positions in data order,
+// as FFmpeg AVChannelPosition values (the AV_CH_* bit masks), or nil when the
+// frame carries no layout. Read it before SetChannelLayout, which overwrites
+// the layout with the default one for the channel count.
+func (f *FrameWrapper) ChannelPositions() []uint32 {
+	if f == nil || f.frame.IsNil() {
+		return nil
+	}
+	return avutil.FrameChannelPositions(f.frame.ptr)
+}
+
 // SetChannelLayout assigns the default FFmpeg layout for the given channel
 // count to the frame. Decoders that carry channel mapping outside FFmpeg (Opus
 // mapping family 3, for example) leave AVFrame.ch_layout unspecified while

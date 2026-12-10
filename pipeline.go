@@ -578,11 +578,17 @@ func (p *Player) ensureOutput(deviceID string) error {
 	if sourceCh <= 0 {
 		sourceCh = p.meta.Channels
 	}
+	stream := p.stream
 	rate := pipeFmt.SampleRate
 	if rate <= 0 {
 		rate = pcm.DefaultSampleRate
 	}
 	p.mu.Unlock()
+
+	// The real layout of what the decoder feeds the pipe, when it reports one.
+	// PipeWire needs it to describe a multichannel stream: without a channel
+	// map it keeps only the front pair and drops the rest.
+	layout := sourceLayout(stream, sourceCh)
 
 	// Device enumeration can be slow (WASAPI/Core Audio); do it after releasing
 	// p.mu so FFI calls from the main thread never wait on it.
@@ -591,10 +597,11 @@ func (p *Player) ensureOutput(deviceID string) error {
 			driverName = d.Name()
 		}
 	}
-	outCh := outputChannelPlan(driverName, deviceID, sourceCh)
+	outCh := outputChannelPlan(driverName, deviceID, sourceCh, layout)
 	opts := output.Options{
 		DeviceID:     deviceID,
 		Format:       pcm.Format{SampleRate: rate, Channels: outCh},
+		Layout:       layout,
 		PeriodFrames: periodFrames,
 		AppName:      appName,
 		StreamName:   streamName,
@@ -617,6 +624,7 @@ func (p *Player) ensureOutput(deviceID string) error {
 		p.logf("output open at %d ch failed (%v); retrying stereo", outCh, err)
 		outCh = pcm.DefaultChannels
 		opts.Format.Channels = outCh
+		opts.Layout = nil
 		out, driver, err = output.Open(driverName, opts)
 	}
 	if err != nil {
@@ -667,19 +675,42 @@ func (p *Player) ensureOutput(deviceID string) error {
 	return nil
 }
 
+// sourceLayout reports the layout of what the decoder feeds the pipe: the
+// stream's own (decode.Layouter), else FFmpeg's default for the channel count.
+// It returns nil when neither can describe the channels.
+func sourceLayout(stream decode.Stream, channels int) pcm.Layout {
+	if l, ok := stream.(decode.Layouter); ok {
+		if lay := l.Layout(); len(lay) == channels && lay.Known() {
+			return lay
+		}
+	}
+	if lay := pcm.DefaultLayout(channels); lay.Known() {
+		return lay
+	}
+	return nil
+}
+
 // outputChannelPlan picks the channel count for a new endpoint. Multichannel
 // sources are kept intact when the backend can carry them; otherwise the
 // player folds them to stereo in Read (never in the decoder — swresample
 // cannot rematrix unknown layouts such as 7.1.4 Opus).
-func outputChannelPlan(driverName, deviceID string, sourceCh int) int {
+func outputChannelPlan(driverName, deviceID string, sourceCh int, layout pcm.Layout) int {
 	if sourceCh <= pcm.DefaultChannels {
 		return pcm.DefaultChannels
 	}
 	switch driverName {
 	case "pipewire":
-		// The stream node can advertise the source layout and PipeWire inserts
-		// a channelmixer when the sink is stereo, so keep all channels.
-		return sourceCh
+		// Keep every channel only when the stream can be described: PipeWire
+		// drops every channel past the front pair of a stream without a
+		// channel map (a 4-channel Ogg — QQ Music's 640 tier — came out as its
+		// first two channels only). With a known layout the driver sets
+		// SPA_FORMAT_AUDIO_position and PipeWire's own mixer folds it to the
+		// sink; without one, fold here, where pcm's downmix table keeps every
+		// channel audible.
+		if layout != nil && len(layout) == sourceCh {
+			return sourceCh
+		}
+		return pcm.DefaultChannels
 	case "null":
 		return pcm.DefaultChannels
 	}
