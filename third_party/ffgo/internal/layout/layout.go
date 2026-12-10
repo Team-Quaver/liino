@@ -133,6 +133,7 @@ const (
 	ctxStreams   = 48
 
 	channelLayoutNbChannels = 4 // AVChannelLayout.nb_channels, right after .order
+	channelLayoutMask       = 8 // AVChannelLayout.u.mask / u.map, right after .nb_channels
 	avFrameFlagKey          = 2 // 1 << 1
 
 	maxPlanes   = 8 // AV_NUM_DATA_POINTERS
@@ -409,6 +410,55 @@ func FrameChannels(f unsafe.Pointer) int32 {
 		return geom
 	}
 	return tab
+}
+
+// FrameChannelPositions returns the channel positions of a decoded audio
+// frame, in the order its channels appear, as FFmpeg AVChannelPosition values
+// (the AV_CH_* bit masks). It returns nil when the frame carries no layout:
+// the decoder left AVChannelLayout unspecified, or the running FFmpeg has no
+// measured layout.
+//
+// A native layout is a mask, and its data order is the bit order; a custom
+// layout points at an explicit array. Ambisonic layouts are not positions and
+// yield nil.
+func FrameChannelPositions(f unsafe.Pointer) []uint32 {
+	t := Resolve()
+	if t == nil || f == nil || t.Frame.ChLayout == Absent {
+		return nil
+	}
+	base := t.Frame.ChLayout
+	n := readI32(f, base+channelLayoutNbChannels)
+	if n <= 0 || n > maxChannels {
+		return nil
+	}
+	switch readI32(f, base) { // AVChannelLayout.order
+	case 1: // AV_CHANNEL_ORDER_NATIVE
+		mask := uint64(readI64(f, base+channelLayoutMask))
+		if mask == 0 {
+			return nil
+		}
+		out := make([]uint32, 0, n)
+		for bit := 0; bit < 64 && len(out) < int(n); bit++ {
+			if mask&(1<<uint(bit)) != 0 {
+				out = append(out, 1<<uint(bit))
+			}
+		}
+		if len(out) != int(n) {
+			return nil // the mask and the channel count disagree
+		}
+		return out
+	case 2: // AV_CHANNEL_ORDER_CUSTOM
+		m := readPtr(f, base+channelLayoutMask)
+		if m == nil {
+			return nil
+		}
+		out := make([]uint32, n)
+		for i := int32(0); i < n; i++ {
+			out[i] = uint32(readI32(m, int(i)*4))
+		}
+		return out
+	}
+	return nil
 }
 
 // FrameSampleRate returns AVFrame.sample_rate, or 0 when it cannot be trusted.

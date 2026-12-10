@@ -84,6 +84,10 @@ type Options struct {
 	AppName      string     // "Quaver Music" - shown by the OS mixer
 	StreamName   string     // track title or "playback"
 	Source       Source     // required
+	// Layout is the channel layout of Format.Channels, in data order. Drivers
+	// that can describe a channel map (PipeWire) use it; without one they keep
+	// only the front pair of a multichannel stream.
+	Layout pcm.Layout
 
 	// AdaptiveRate asks PipeWire to move the graph to Format.SampleRate
 	// (node.rate); otherwise it keeps its clock and resamples.

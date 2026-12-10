@@ -88,6 +88,7 @@ func (driver) Open(opts output.Options) (output.Output, error) {
 	}
 	s.pump = output.NewPump(opts.Source, opts.Format, opts.OnUnderrun, opts.OnError, opts.Log)
 
+	positions := spaPositions(opts.Layout, opts.Format.Channels)
 	player, err := pw.NewPlayer(pw.PlayerConfig{
 		SampleRate:      opts.Format.SampleRate,
 		Channels:        opts.Format.Channels,
@@ -100,6 +101,7 @@ func (driver) Open(opts output.Options) (output.Output, error) {
 		StreamName:   opts.StreamName,
 		MediaRole:    "Music",
 		AdaptiveRate: opts.AdaptiveRate,
+		Positions:    positions,
 	}, pw.PlayerCallbacks{
 		Fill:       s.fill,
 		OnUnderrun: func(frames int) { s.Logf("graph underrun, %d frames filled with silence", frames) },
@@ -270,3 +272,73 @@ func stateName(st pw.PlayerState) string {
 }
 
 func init() { output.Register(driver{}) }
+
+// spaPositions maps a pcm.Layout onto PipeWire's channel map (enum
+// spa_audio_channel), one position per channel in data order. It returns nil
+// when the layout does not describe exactly these channels: an unpositioned
+// stream makes PipeWire's channelmixer keep only the front pair and drop the
+// rest, so the caller must fold to stereo instead of handing over what it
+// cannot describe.
+func spaPositions(layout pcm.Layout, channels int) []uint32 {
+	if channels <= 0 || len(layout) != channels || !layout.Known() {
+		return nil
+	}
+	out := make([]uint32, 0, len(layout))
+	for _, p := range layout {
+		id, ok := spaPosition(p)
+		if !ok {
+			return nil
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// spaPosition maps one pcm.Position onto enum spa_audio_channel.
+func spaPosition(p pcm.Position) (uint32, bool) {
+	switch p {
+	case pcm.PositionUnknown:
+		return 0, true // SPA_AUDIO_CHANNEL_UNKNOWN
+	case pcm.PositionNA:
+		return 1, true
+	case pcm.PositionMono:
+		return 2, true
+	case pcm.PositionFrontLeft:
+		return 3, true
+	case pcm.PositionFrontRight:
+		return 4, true
+	case pcm.PositionFrontCenter:
+		return 5, true
+	case pcm.PositionLowFrequency:
+		return 6, true
+	case pcm.PositionSideLeft:
+		return 7, true
+	case pcm.PositionSideRight:
+		return 8, true
+	case pcm.PositionFrontLeftOfCenter:
+		return 9, true
+	case pcm.PositionFrontRightOfCenter:
+		return 10, true
+	case pcm.PositionRearCenter:
+		return 11, true
+	case pcm.PositionRearLeft:
+		return 12, true
+	case pcm.PositionRearRight:
+		return 13, true
+	case pcm.PositionTopCenter:
+		return 14, true
+	case pcm.PositionTopFrontLeft:
+		return 15, true
+	case pcm.PositionTopFrontCenter:
+		return 16, true
+	case pcm.PositionTopFrontRight:
+		return 17, true
+	case pcm.PositionTopRearLeft:
+		return 18, true
+	case pcm.PositionTopRearCenter:
+		return 19, true
+	case pcm.PositionTopRearRight:
+		return 20, true
+	}
+	return 0, false
+}

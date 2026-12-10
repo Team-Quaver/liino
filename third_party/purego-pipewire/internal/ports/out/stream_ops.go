@@ -8,6 +8,11 @@ type PlaybackFormat struct {
 	SampleRate      int
 	Channels        int
 	FramesPerBuffer int
+	// Positions is the channel map, one SPA channel position per channel, in
+	// data order (spa_channel_position values). Empty leaves the map unset:
+	// PipeWire then guesses, and its guess keeps only the front pair of a
+	// multichannel stream.
+	Positions []uint32
 }
 
 // StreamProperties are the identity fields the OS mixer shows. Upstream passed

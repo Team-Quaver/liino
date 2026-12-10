@@ -43,7 +43,10 @@ type PlayerConfig struct {
 	SampleRate      int
 	FramesPerBuffer int
 	Channels        int
-	UnderrunPolicy  UnderrunPolicy
+	// Positions is the channel map (spa_channel_position values, one per
+	// channel, in data order). Empty leaves the map unset.
+	Positions      []uint32
+	UnderrunPolicy UnderrunPolicy
 	// Stream identity shown by the OS mixer.
 	AppName    string
 	StreamName string
