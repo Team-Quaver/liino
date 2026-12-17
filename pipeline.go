@@ -123,28 +123,59 @@ func (p *Player) ensurePipe(gen uint64, channels, rate int) {
 
 // detachOutputForRate retires a session whose clock differs from the decoder's.
 // The caller closes it before the pipe moves, so its callback never sees
-// new-rate frames. ok=false means a newer load superseded gen.
-func (p *Player) detachOutputForRate(gen uint64, rate int) (output.Output, bool) {
+// new-rate frames. retired=true means an old session was stopped and closed;
+// oldRate is its clock. ok=false means a newer load superseded gen.
+func (p *Player) detachOutputForRate(gen uint64, rate int) (oldRate int, retired, ok bool) {
+	// Fast path: no session has to be retired (the common same-rate track
+	// switch). Do not wait for an in-flight output open that holds outputMu;
+	// a new load must be able to publish loaded and buffer while the previous
+	// device open is still finishing.
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed || p.gen.curLoad() != gen {
-		return nil, false
+		p.mu.Unlock()
+		return 0, false, false
 	}
 	if rate <= 0 {
-		return nil, true
+		p.mu.Unlock()
+		return 0, false, true
 	}
+	pipeRateChanged := false
 	if pipe := p.pipe.Load(); pipe != nil && pipe.Format().SampleRate != rate {
-		// Mark the format transition before the device session is retired:
-		// an output open that captured the old clock must not commit between
-		// this point and setStreamFormat.
+		pipeRateChanged = true
+	}
+	if p.out == nil || p.out.Format().SampleRate == rate {
+		if pipeRateChanged {
+			p.gen.nextEpoch()
+		}
+		p.mu.Unlock()
+		return 0, false, true
+	}
+	p.mu.Unlock()
+
+	p.outputMu.Lock()
+	defer p.outputMu.Unlock()
+	p.mu.Lock()
+	if p.closed || p.gen.curLoad() != gen {
+		p.mu.Unlock()
+		return 0, false, false
+	}
+	// Mark the format transition before the device session is retired: an
+	// output open that captured the old clock must not commit between this
+	// point and setStreamFormat.
+	if pipe := p.pipe.Load(); pipe != nil && pipe.Format().SampleRate != rate {
 		p.gen.nextEpoch()
 	}
 	if p.out == nil || p.out.Format().SampleRate == rate {
-		return nil, true
+		p.mu.Unlock()
+		return 0, false, true
 	}
 	out := p.out
 	p.out = nil
-	return out, true
+	oldRate = out.Format().SampleRate
+	p.mu.Unlock()
+	_ = out.Stop()
+	_ = out.Close()
+	return oldRate, true, true
 }
 
 // setStreamFormat points pipe, DSP chain and clock at the decoder's format.
@@ -237,16 +268,13 @@ func (p *Player) decodeLoop(ctx context.Context, gen uint64, src decode.Source, 
 	// The decoder keeps the source layout, and may now also keep its clock.
 	// A session opened for the previous track cannot be retimed in place; it
 	// is closed here, before any frame at the new rate can reach it.
-	staleOut, ok := p.detachOutputForRate(gen, srcRate)
+	oldRate, retired, ok := p.detachOutputForRate(gen, srcRate)
 	if !ok {
 		_ = stream.Close()
 		return
 	}
-	if staleOut != nil {
-		p.logf("output clock %d Hz -> %d Hz; reopening the session",
-			staleOut.Format().SampleRate, p.pipelineRate())
-		_ = staleOut.Stop()
-		_ = staleOut.Close()
+	if retired {
+		p.logf("output clock %d Hz -> %d Hz; reopening the session", oldRate, srcRate)
 	}
 	if !p.setStreamFormat(gen, srcCh, srcRate) {
 		_ = stream.Close()
@@ -393,14 +421,12 @@ func (p *Player) decodeLoop(ctx context.Context, gen uint64, src decode.Source, 
 		// decoded frame. Keep the pipe and DSP in sync when that happens; a
 		// clock change also retires the device session, exactly like load.
 		if format := p.pipe.Load().Format(); format.Channels != ch || format.SampleRate != rate {
-			staleOut, ok := p.detachOutputForRate(gen, rate)
+			oldRate, retired, ok := p.detachOutputForRate(gen, rate)
 			if !ok {
 				return
 			}
-			if staleOut != nil {
-				p.logf("decoder clock changed to %d Hz; reopening the session", p.pipelineRate())
-				_ = staleOut.Stop()
-				_ = staleOut.Close()
+			if retired {
+				p.logf("decoder clock changed: %d Hz -> %d Hz; reopening the session", oldRate, rate)
 			}
 			if !p.setStreamFormat(gen, ch, rate) {
 				return
@@ -537,15 +563,31 @@ func (p *Player) markEOF(gen uint64) {
 }
 
 func (p *Player) failGen(gen uint64, err error) {
-	if p.stale(gen) || err == nil {
+	if err == nil {
 		return
 	}
-	p.fail(err)
+	p.mu.Lock()
+	if p.closed || gen != p.gen.curLoad() {
+		p.mu.Unlock()
+		return
+	}
+	p.err = err
+	p.state = StateFailed
+	p.wantPlay = false
+	snap := p.snapshotLocked()
+	p.mu.Unlock()
+	p.publishFrom(gen, Event{Kind: KindFailed, Name: "failed", Err: err.Error(), Snapshot: snap})
+	if p.cfg.OnError != nil {
+		p.cfg.OnError(err)
+	}
 }
 
-// ensureOutput opens the device session lazily: New() must not grab an audio
-// endpoint, otherwise a headless process could never even construct a player.
-func (p *Player) ensureOutput(deviceID string) error {
+// ensureOutputLocked opens the device session lazily: New() must not grab an
+// audio endpoint, otherwise a headless process could never even construct
+// a player. The caller must hold outputMu;
+// it returns the load generation that owns the installed session so callers
+// never start a session on behalf of a load that has already been superseded.
+func (p *Player) ensureOutputLocked(deviceID string) (uint64, error) {
 	// Serialise opens, but never hold p.mu across output.Open: PipeWire stream
 	// creation waits on the session manager and can block arbitrarily. With mu
 	// held there, every FFI call from the host (clock/snapshot/nextEvent) parks
@@ -556,13 +598,15 @@ func (p *Player) ensureOutput(deviceID string) error {
 
 	p.mu.Lock()
 	if p.out != nil {
+		gen := p.gen.curLoad()
 		p.mu.Unlock()
-		return nil
+		return gen, nil
 	}
 	if p.closed {
 		p.mu.Unlock()
-		return ErrClosed
+		return 0, ErrClosed
 	}
+	startGen := p.gen.curLoad()
 	driverName := p.cfg.Driver
 	periodFrames := p.cfg.PeriodFrames
 	appName := p.cfg.AppName
@@ -628,8 +672,25 @@ func (p *Player) ensureOutput(deviceID string) error {
 		out, driver, err = output.Open(driverName, opts)
 	}
 	if err != nil {
-		return err
+		p.mu.Lock()
+		superseded := p.closed || p.gen.curLoad() != startGen
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return 0, ErrClosed
+		}
+		if superseded {
+			return 0, errOutputStale
+		}
+		return 0, err
 	}
+	var installed bool
+	defer func() {
+		if !installed {
+			_ = out.Stop()
+			_ = out.Close()
+		}
+	}()
 
 	dev := out.Device()
 	if dev.ID == "" {
@@ -648,31 +709,31 @@ func (p *Player) ensureOutput(deviceID string) error {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		_ = out.Close()
-		return ErrClosed
+		return 0, ErrClosed
 	}
 	if p.out != nil {
 		// Another caller won the race while we were opening; drop ours.
+		gen := p.gen.curLoad()
 		p.mu.Unlock()
-		_ = out.Close()
-		return nil
+		return gen, nil
 	}
 	if p.gen.curEpoch() != epoch || p.pipe.Load().Format().SampleRate != pipeFmt.SampleRate {
 		// The decoder moved to another clock while this session was opening.
 		// Keeping it would feed new-rate frames to an old-rate stream.
 		p.mu.Unlock()
-		_ = out.Close()
-		return errOutputStale
+		return 0, errOutputStale
 	}
 	p.out = out
 	p.driver = driver
 	p.cfg.Driver = driver.Name()
 	p.device = dev
 	p.outChannels.Store(int32(outCh))
+	gen := p.gen.curLoad()
 	p.mu.Unlock()
+	installed = true
 
 	p.logf("output %s opened on %q (latency %s)", driver.Name(), dev.Name, out.Latency())
-	return nil
+	return gen, nil
 }
 
 // sourceLayout reports the layout of what the decoder feeds the pipe: the
@@ -753,21 +814,42 @@ func outputChannelPlan(driverName, deviceID string, sourceCh int, layout pcm.Lay
 // endpoint is the one combination that never recovers on its own, because the
 // monitor only starts devices from Loading/Ready and nothing pulls frames to
 // trigger an underrun.
-func (p *Player) startDevice() error {
+func (p *Player) startDevice(gen uint64) error {
+	p.outputMu.Lock()
+	defer p.outputMu.Unlock()
+
 	p.mu.Lock()
+	if p.closed || p.gen.curLoad() != gen {
+		p.mu.Unlock()
+		return ErrNotRunning
+	}
 	out := p.out
 	deviceID := p.cfg.DeviceID
 	p.mu.Unlock()
 	if out == nil {
-		if err := p.ensureOutput(deviceID); err != nil {
-			if errors.Is(err, errOutputStale) {
-				return err
+		openedGen, err := p.ensureOutputLocked(deviceID)
+		if err != nil {
+			if errors.Is(err, errOutputStale) || errors.Is(err, ErrClosed) {
+				return ErrNotRunning
 			}
-			p.fail(err)
+			p.mu.Lock()
+			stale := p.closed || p.gen.curLoad() != gen
+			p.mu.Unlock()
+			if stale {
+				return ErrNotRunning
+			}
+			p.failGen(gen, err)
 			return err
 		}
 		p.mu.Lock()
+		if p.closed || p.gen.curLoad() != openedGen {
+			// The load changed again while the session was opening; the new
+			// load's own start attempt will open/start what it needs.
+			p.mu.Unlock()
+			return ErrNotRunning
+		}
 		out = p.out
+		gen = openedGen
 		p.mu.Unlock()
 	}
 	// Close or a device rebuild can drop the session between ensureOutput
@@ -777,31 +859,47 @@ func (p *Player) startDevice() error {
 	}
 	if err := out.Start(); err != nil {
 		p.mu.Lock()
-		replaced := p.closed || p.out != out
+		replaced := p.closed || p.out != out || p.gen.curLoad() != gen
+		detached := false
+		if !replaced && p.out == out {
+			// A failed output may be stuck in a terminal state (purego-pipewire
+			// errors are terminal until the session is reopened). Drop it so the
+			// next attempt opens a fresh endpoint instead of failing forever.
+			p.out = nil
+			p.gen.nextEpoch()
+			detached = true
+		}
 		p.mu.Unlock()
 		if replaced {
 			// A track/rate change retired this session while it was starting.
 			// The monitor opens the new one; this is not a playback failure.
 			return ErrNotRunning
 		}
-		p.fail(fmt.Errorf("output start: %w", err))
+		if detached {
+			_ = out.Stop()
+			_ = out.Close()
+		}
+		p.failGen(gen, fmt.Errorf("output start: %w", err))
 		return err
 	}
-	// Start() may return after a rate change retired the session. Do not leave
-	// a running stream that nobody will drain.
+	// Start() may return after a track/rate change retired the session. Do not
+	// leave a running stream that nobody will drain.
 	p.mu.Lock()
-	replaced := p.closed || p.out != out
-	if !replaced {
+	sameLoad := !p.closed && p.out == out && p.gen.curLoad() == gen
+	if sameLoad {
 		p.outStart = time.Now()
 		p.outStartFrames = p.pulled.Load()
 	}
+	replaced := p.closed || p.out != out
 	p.mu.Unlock()
 	if replaced {
 		_ = out.Stop()
 		_ = out.Close()
 		return ErrNotRunning
 	}
-	p.publish(Event{Kind: KindPlaying, Name: "playing"})
+	if sameLoad {
+		p.publishFrom(gen, Event{Kind: KindPlaying, Name: "playing"})
+	}
 	return nil
 }
 
@@ -814,26 +912,39 @@ func (p *Player) startDevice() error {
 //
 // Single-flight by design: the attempt stays claimed while it runs, so a dead
 // endpoint cannot stack one blocked open after another behind the other.
-func (p *Player) requestDeviceStart() {
-	if !p.starting.CompareAndSwap(false, true) {
+func (p *Player) requestDeviceStart(gen uint64) {
+	p.mu.Lock()
+	if p.closed || p.gen.curLoad() != gen {
+		p.mu.Unlock()
 		return
 	}
+	if p.startingGen == gen {
+		p.mu.Unlock()
+		return
+	}
+	p.startingGen = gen
+	p.mu.Unlock()
 	go func() {
-		defer p.starting.Store(false)
-		err := p.startDevice()
-		if err == nil {
-			return
-		}
-		// The endpoint never came up (closed under us, or a rebuild owns it).
-		// Hand the state back to Ready so the next tick tries again; leaving it
-		// Playing freezes the timeline in silence with nothing to recover it.
-		p.logf("device start failed: %v", err)
+		err := p.startDevice(gen)
 		p.mu.Lock()
-		if !p.closed && p.state == StatePlaying {
+		if p.startingGen == gen {
+			p.startingGen = 0
+		}
+		current := !p.closed && p.gen.curLoad() == gen
+		if err != nil && current && p.state == StatePlaying {
+			// The endpoint never came up (closed under us, or a rebuild owns
+			// it). Hand the state back to Ready so the next tick tries again;
+			// leaving it Playing freezes the timeline in silence with nothing
+			// to recover it.
 			p.state = StateReady
 		}
 		p.mu.Unlock()
-		p.nudge()
+		if err != nil {
+			p.logf("device start failed: %v", err)
+			if current {
+				p.nudge()
+			}
+		}
 	}()
 }
 
@@ -899,9 +1010,10 @@ func (p *Player) evaluate() {
 		// time, so the pipe can stay below the preroll depth forever even while
 		// frames reach the device. Frames actually pulled are the truth.
 		if p.wantPlay && (avail >= preroll || p.eof || p.framesPulledSince(period)) {
+			gen := p.gen.curLoad()
 			p.state = StatePlaying
 			p.mu.Unlock()
-			p.requestDeviceStart()
+			p.requestDeviceStart(gen)
 			return
 		}
 	case StateBuffering:
@@ -970,13 +1082,17 @@ func (p *Player) finishLocked() {
 	// The output is shared by every load. A close can block while the user has
 	// already started the next track; stopping the session then would freeze
 	// the new stream, so only the generation that still owns it may do so.
-	p.mu.Lock()
-	stale := p.closed || p.gen.curLoad() != gen
-	p.mu.Unlock()
 	stoppedOutput := false
-	if !stale && out != nil {
-		_ = out.Stop()
-		stoppedOutput = true
+	if out != nil {
+		p.outputMu.Lock()
+		p.mu.Lock()
+		stale := p.closed || p.gen.curLoad() != gen
+		p.mu.Unlock()
+		if !stale {
+			_ = out.Stop()
+			stoppedOutput = true
+		}
+		p.outputMu.Unlock()
 	}
 	if !p.publishFrom(gen, Event{Kind: KindEnded, Name: "ended", Snapshot: snap}) && stoppedOutput {
 		p.resumeAfterSupersededStop(gen)

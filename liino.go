@@ -183,7 +183,11 @@ type Player struct {
 	// openMu serialises device opens without holding mu: PipeWire/WASAPI stream
 	// creation may block for an unbounded time, and FFI callers (clock/snapshot)
 	// must never wait on it from the host's UI thread.
-	openMu      sync.Mutex
+	openMu sync.Mutex
+	// outputMu serialises ownership and lifecycle calls on p.out across the
+	// monitor, decode goroutines, device switches and Close. It is always
+	// acquired before mu; never hold it while waiting for decWG/monWG.
+	outputMu    sync.Mutex
 	state       State
 	src         decode.Source
 	meta        decode.Meta
@@ -228,18 +232,19 @@ type Player struct {
 	// device; otherwise seek leaves the UI in a permanent buffering state while
 	// audio keeps playing.
 	bufferAt uint64
-	// starting is the single-flight flag for the asynchronous device start
-	// (see requestDeviceStart). Without it the monitor would queue one blocked
-	// session open after another behind a sound service that never answers.
-	starting atomic.Bool
-	decoded  atomic.Uint64 // frames produced by the decoder since the last seek
-	gen      generations
-	quit     chan struct{}
-	wake     chan struct{}
-	seekReq  chan seekRequest
-	closed   bool
-	decWG    sync.WaitGroup
-	monWG    sync.WaitGroup
+	// startingGen is the load generation whose asynchronous device start is
+	// in flight (see requestDeviceStart). Zero means idle. It is protected by
+	// mu; a newer load can replace it without letting the old attempt clear
+	// the new claim when it finishes.
+	startingGen uint64
+	decoded     atomic.Uint64 // frames produced by the decoder since the last seek
+	gen         generations
+	quit        chan struct{}
+	wake        chan struct{}
+	seekReq     chan seekRequest
+	closed      bool
+	decWG       sync.WaitGroup
+	monWG       sync.WaitGroup
 }
 
 // New creates a player. It does not touch an audio device until Play is called,
@@ -317,6 +322,7 @@ func (p *Player) Open(ctx context.Context, src decode.Source, opts OpenOptions) 
 	p.loopAlive = true
 	p.outStart = time.Time{}
 	p.outStartFrames = 0
+	p.startingGen = 0
 	p.dropQueuedSeek() // a target queued for the previous track must not move this one
 	p.pending = nil
 	p.pulled.Store(0)
@@ -543,13 +549,17 @@ func (p *Player) hardStopIf(trackGen uint64) {
 	// Closing the stream can wait on a network read (up to rw_timeout). If a
 	// newer Open landed meanwhile it owns the same output object, so stopping
 	// it here would silence the new track; leave the session to the new lease.
-	p.mu.Lock()
-	stale := p.closed || p.gen.curLoad() != gen
-	p.mu.Unlock()
 	stoppedOutput := false
-	if !stale && out != nil {
-		_ = out.Stop()
-		stoppedOutput = true
+	if out != nil {
+		p.outputMu.Lock()
+		p.mu.Lock()
+		stale := p.closed || p.gen.curLoad() != gen
+		p.mu.Unlock()
+		if !stale {
+			_ = out.Stop()
+			stoppedOutput = true
+		}
+		p.outputMu.Unlock()
 	}
 	if !p.publishFrom(gen, Event{Kind: KindClosed, Name: "stopped"}) && stoppedOutput {
 		p.resumeAfterSupersededStop(gen)
@@ -1069,9 +1079,11 @@ func (p *Player) State() State {
 // Close stops playback, releases the device session and the decoder, and
 // permanently shuts the player down.
 func (p *Player) Close() error {
+	p.outputMu.Lock()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
+		p.outputMu.Unlock()
 		return nil
 	}
 	p.closed = true
@@ -1079,11 +1091,13 @@ func (p *Player) Close() error {
 	p.state = StateClosed
 	p.loopAlive = false
 	p.pending = nil
+	p.startingGen = 0
 	out := p.out
 	stream := p.stream
 	p.out = nil
 	p.stream = nil
 	p.mu.Unlock()
+	p.outputMu.Unlock()
 
 	close(p.quit)
 	p.pipe.Load().Close()
@@ -1097,9 +1111,11 @@ func (p *Player) Close() error {
 		}
 	}
 	if out != nil {
+		p.outputMu.Lock()
 		if err := out.Close(); err != nil {
 			errs = append(errs, err)
 		}
+		p.outputMu.Unlock()
 	}
 	p.publish(Event{Kind: KindClosed, Name: "closed"})
 	return errors.Join(errs...)
@@ -1167,7 +1183,13 @@ func (p *Player) reopenIf(loadGen, seekGen uint64, at time.Duration, resume bool
 // position alive. The old session pointer must be dropped first: ensureOutput
 // would otherwise reuse a closed output.
 func (p *Player) rebuildOutput(deviceID string) error {
+	p.outputMu.Lock()
+	defer p.outputMu.Unlock()
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return ErrClosed
+	}
 	out := p.out
 	p.out = nil
 	p.gen.nextEpoch()
@@ -1178,7 +1200,8 @@ func (p *Player) rebuildOutput(deviceID string) error {
 		_ = out.Stop()
 		_ = out.Close()
 	}
-	return p.ensureOutput(deviceID)
+	_, err := p.ensureOutputLocked(deviceID)
+	return err
 }
 
 // fail records an asynchronous error and stops the machine.

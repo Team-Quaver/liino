@@ -42,12 +42,33 @@ const (
 )
 
 // streamCallbackStorage keeps the pw_stream_events struct and its
-// associated Go callback alive for the lifetime of the stream.
-// Without this, the stack-allocated values in CreatePlaybackStream
-// would be collected while PipeWire still holds pointers to them.
+// associated Go state alive for the lifetime of the stream. The C process
+// callback pointer is shared by every stream (purego callbacks can never be
+// freed and there is a hard limit of 2000 per process), so the per-stream
+// callback goes through the user_data pointer instead of allocating a new
+// callback on every output session.
 type streamCallbackStorage struct {
-	processCb uintptr
 	events    pw_stream_events
+	onProcess func()
+}
+
+var (
+	processCbOnce sync.Once
+	processCb     uintptr
+)
+
+func processCallback(data unsafe.Pointer) {
+	storage := (*streamCallbackStorage)(data)
+	if storage != nil && storage.onProcess != nil {
+		storage.onProcess()
+	}
+}
+
+func playbackProcessCallback() uintptr {
+	processCbOnce.Do(func() {
+		processCb = purego.NewCallback(processCallback)
+	})
+	return processCb
 }
 
 // streamOpsImpl implements portout.StreamOps using the real PipeWire C API
@@ -87,13 +108,10 @@ func (s *streamOpsImpl) CreatePlaybackStream(loopPtr unsafe.Pointer, name string
 	nameBytes := append([]byte(name), 0)
 
 	// Build persistent callback storage that outlives this function.
-	storage := &streamCallbackStorage{}
-	storage.processCb = purego.NewCallback(func(_ unsafe.Pointer) {
-		onProcess()
-	})
+	storage := &streamCallbackStorage{onProcess: onProcess}
 	storage.events = pw_stream_events{
 		version: pwVersionStreamEvents,
-		process: storage.processCb,
+		process: playbackProcessCallback(),
 	}
 
 	ptr := pw_stream_new_simple(
@@ -101,7 +119,7 @@ func (s *streamOpsImpl) CreatePlaybackStream(loopPtr unsafe.Pointer, name string
 		&nameBytes[0],
 		buildStreamProperties(props, name), // application.name / media.name / node.name
 		unsafe.Pointer(&storage.events),    // events
-		nil,                                // data
+		unsafe.Pointer(storage),            // data passed to the process callback
 	)
 	if ptr == nil {
 		return nil, errStreamCreate

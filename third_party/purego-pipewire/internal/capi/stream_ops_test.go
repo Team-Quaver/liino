@@ -825,3 +825,48 @@ func TestDestroyStreamReleasesPinnedParams(t *testing.T) {
 		t.Error("expected connectParams to be removed after DestroyStream")
 	}
 }
+
+// 每次重建输出会话都注册一个新的 purego 回调会耗尽进程级 2000 个回调上限
+// （连续切歌/频繁换采样率后 panic）。所有 stream 必须复用同一个 C 回调，
+// 通过 pw_stream_new_simple 的 user_data 找回各自的 onProcess。
+func TestCreatePlaybackStreamReusesProcessCallback(t *testing.T) {
+	origGetLoop := pw_main_loop_get_loop
+	origNewSimple := pw_stream_new_simple
+	t.Cleanup(func() {
+		pw_main_loop_get_loop = origGetLoop
+		pw_stream_new_simple = origNewSimple
+	})
+
+	pw_main_loop_get_loop = func(loop unsafe.Pointer) unsafe.Pointer {
+		return opaquePtr()
+	}
+	var callbacks []uintptr
+	pw_stream_new_simple = func(context unsafe.Pointer, name *byte, props unsafe.Pointer, events unsafe.Pointer, data unsafe.Pointer) unsafe.Pointer {
+		ev := (*pw_stream_events)(events)
+		callbacks = append(callbacks, ev.process)
+		if data == nil {
+			t.Fatal("pw_stream_new_simple received nil user_data; process callback cannot find its stream")
+		}
+		return opaquePtr()
+	}
+
+	ops := &streamOpsImpl{pinned: make(map[unsafe.Pointer]*streamCallbackStorage)}
+	for i := 0; i < 2; i++ {
+		called := 0
+		stream, err := ops.CreatePlaybackStream(opaquePtr(), "test", portout.StreamProperties{}, func() { called++ })
+		if err != nil {
+			t.Fatalf("CreatePlaybackStream #%d: %v", i, err)
+		}
+		storage := ops.pinned[stream]
+		if storage == nil {
+			t.Fatalf("stream #%d was not pinned", i)
+		}
+		storage.onProcess()
+		if called != 1 {
+			t.Fatalf("stream #%d onProcess called %d times, want 1", i, called)
+		}
+	}
+	if callbacks[0] == 0 || callbacks[0] != callbacks[1] {
+		t.Fatalf("process callbacks differ across streams: %v", callbacks)
+	}
+}

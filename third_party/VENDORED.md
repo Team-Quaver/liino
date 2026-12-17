@@ -108,12 +108,29 @@ upstream import path.
    stream node. Without that property PipeWire keeps the graph at its default
    clock and resamples the stream even when `default.clock.allowed-rates`
    lists the song's rate (mpv requests it the same way).
+5. `internal/capi/loop_lock.go`: no longer registers `pw_loop_lock` /
+   `pw_loop_unlock`. Those symbols do not exist in libpipewire 1.4.2 (Debian
+   13) — calling `purego.RegisterLibFunc` for them panicked during `pw.Init()`
+   and killed playback on startup. Stream lifecycle calls now go through
+   `pw_loop_invoke(..., block=true)` (available in every supported
+   libpipewire), which runs them on the owning main-loop thread. Holding
+   `pw_loop_lock` around `pw_stream_set_active` also deadlocked on PipeWire
+   1.6 under rapid track switches because the function internally locks its
+   data loop.
+6. `internal/capi/stream_ops.go`: the `pw_stream_events.process` trampoline is
+   allocated once per process and passed per-stream state through the
+   `pw_stream_new_simple` user_data pointer. Previously every output session
+   called `purego.NewCallback`; callbacks are never freed and purego panics
+   after 2000 of them, which consecutive track switches with rate changes
+   eventually hit.
 
 ### Why
 
 Upstream's player API has no way to set stream properties, and the stream's
 node/client therefore kept the default name. There is no runtime workaround
-without the stream pointer (which upstream does not expose).
+without the stream pointer (which upstream does not expose). Items 5–6 also
+fix startup on Debian 13's libpipewire 1.4.2 and consecutive-track-switch hangs
+on PipeWire 1.6 (see the comments in `loop_lock.go` and `stream_ops.go`).
 
 ### Removing the fork
 
